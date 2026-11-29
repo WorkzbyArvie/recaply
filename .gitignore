@@ -1,0 +1,7 @@
+node_modules/
+.next/
+.env
+*.tsbuildinfo
+graphify-out/
+.claude/settings.local.json
+*.traineddata

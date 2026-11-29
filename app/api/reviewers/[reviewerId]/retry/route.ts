@@ -1,0 +1,21 @@
+import { NextResponse } from "next/server";
+import { getAuthUserId } from "@/lib/auth/session";
+import { jsonError, log } from "@/lib/http";
+import { retryGeneration, ServiceError } from "@/lib/reviewer/service";
+import { isUuid } from "@/lib/uploads";
+
+/** Re-queue a reviewer whose background build failed. */
+export async function POST(_req: Request, ctx: { params: Promise<{ reviewerId: string }> }) {
+  const userId = await getAuthUserId();
+  if (!userId) return jsonError(401, "Not authenticated.");
+  const { reviewerId } = await ctx.params;
+  if (!isUuid(reviewerId)) return jsonError(404, "Reviewer not found.");
+  try {
+    await retryGeneration(userId, reviewerId);
+    log("reviewer.retry_requested", { userId, reviewerId });
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    if (err instanceof ServiceError) return jsonError(err.status, err.message);
+    throw err;
+  }
+}

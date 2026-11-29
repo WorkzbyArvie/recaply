@@ -1,0 +1,322 @@
+// Recaply — canonical data model.
+// Isolation rule: every row carries userId, and every child references its parent
+// through a composite (userId, parentId) FK, so the DB rejects cross-user links.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ThemeMode {
+  LIGHT
+  DARK
+  SYSTEM
+}
+
+enum ComfortPreset {
+  STANDARD
+  CALM
+}
+
+enum AssetKind {
+  PPTX
+  PDF
+  DOCX
+  IMAGE
+}
+
+enum AssetStatus {
+  PENDING_UPLOAD
+  UPLOADED
+}
+
+enum JobStatus {
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum SourceKind {
+  SLIDE
+  PAGE
+  PHOTO
+}
+
+enum StudyItemType {
+  FLASHCARD
+  MULTIPLE_CHOICE
+  TRUE_FALSE
+  SHORT_RECALL
+}
+
+enum ReviewerStatus {
+  GENERATING
+  READY
+  FAILED
+}
+
+enum SelfRating {
+  GOT_IT
+  SHAKY
+  MISSED
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique // stored normalized: trim().toLowerCase()
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sessions        Session[]         @relation("UserSessions")
+  preference      UserPreference?   @relation("UserPreference")
+  assets          UploadedAsset[]   @relation("UserAssets")
+  jobs            ExtractionJob[]   @relation("UserJobs")
+  sourceBlocks    SourceBlock[]     @relation("UserSourceBlocks")
+  reviewers       Reviewer[]        @relation("UserReviewers")
+  reviewerSources ReviewerSource[]  @relation("UserReviewerSources")
+  sections        ReviewerSection[] @relation("UserSections")
+  sectionSources  SectionSource[]   @relation("UserSectionSources")
+  studyItems      StudyItem[]       @relation("UserStudyItems")
+  attempts        StudyAttempt[]    @relation("UserAttempts")
+}
+
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  tokenHash  String   @unique // SHA-256 of the opaque cookie token; raw token never stored
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  userAgent  String?
+  ip         String?
+
+  user User @relation("UserSessions", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model UserPreference {
+  userId        String        @id @db.Uuid
+  themeMode     ThemeMode     @default(LIGHT)
+  accentHex     String        @default("#6C8CFF") @db.Char(7) // validated ^#[0-9A-Fa-f]{6}$ at API boundary
+  comfortPreset ComfortPreset @default(STANDARD)
+  fontScale     Decimal       @default(1.00) @db.Decimal(3, 2) // 0.85–1.50, validated at API boundary
+  updatedAt     DateTime      @updatedAt
+
+  user User @relation("UserPreference", fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UploadedAsset {
+  id           String      @id @default(uuid()) @db.Uuid
+  userId       String      @db.Uuid
+  kind         AssetKind
+  status       AssetStatus @default(PENDING_UPLOAD)
+  originalName String
+  mimeType     String
+  sizeBytes    BigInt?
+  storageKey   String      @unique // users/{userId}/assets/{assetId}/{file}
+  batchId      String?     @db.Uuid // groups photos uploaded together
+  batchOrder   Int         @default(0)
+  rotation     Int         @default(0) // 0 | 90 | 180 | 270, validated at API boundary
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  user            User             @relation("UserAssets", fields: [userId], references: [id], onDelete: Cascade)
+  job             ExtractionJob?   @relation("AssetJob")
+  sourceBlocks    SourceBlock[]    @relation("AssetSourceBlocks")
+  reviewerSources ReviewerSource[] @relation("AssetReviewerSources")
+
+  @@unique([userId, id])
+  @@index([userId, createdAt])
+  @@index([userId, batchId, batchOrder])
+}
+
+model ExtractionJob {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @db.Uuid
+  assetId      String    @unique @db.Uuid // one job per asset; retries bump attempts
+  status       JobStatus @default(QUEUED)
+  attempts     Int       @default(0)
+  lockedUntil  DateTime? // worker lease; expired lease => job may be reclaimed (timeout)
+  errorCode    String?
+  errorMessage String?
+  pagesTotal   Int?
+  pagesDone    Int       @default(0) // partial-page recovery resumes from here
+  queuedAt     DateTime  @default(now())
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  user  User          @relation("UserJobs", fields: [userId], references: [id], onDelete: Cascade)
+  asset UploadedAsset @relation("AssetJob", fields: [userId, assetId], references: [userId, id], onDelete: Cascade)
+
+  @@unique([userId, id])
+  @@unique([userId, assetId])
+  @@index([userId, status])
+  @@index([status, lockedUntil]) // worker claim query
+}
+
+model SourceBlock {
+  id            String     @id @default(uuid()) @db.Uuid
+  userId        String     @db.Uuid
+  assetId       String     @db.Uuid
+  sourceKind    SourceKind
+  sourceIndex   Int // 1-based slide / page / photo number
+  blockOrder    Int        @default(0)
+  text          String
+  correctedText String? // user patch of misread OCR; wins over text
+  ocrConfidence Decimal?   @db.Decimal(5, 4) // 0.0000–1.0000; null for native text
+  lowConfidence Boolean    @default(false)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  user           User            @relation("UserSourceBlocks", fields: [userId], references: [id], onDelete: Cascade)
+  asset          UploadedAsset   @relation("AssetSourceBlocks", fields: [userId, assetId], references: [userId, id], onDelete: Cascade)
+  sectionSources SectionSource[] @relation("SourceBlockSections")
+  studyItems     StudyItem[]     @relation("SourceBlockStudyItems")
+
+  @@unique([userId, id])
+  @@unique([assetId, sourceIndex, blockOrder])
+  @@index([userId, assetId])
+  @@index([userId, lowConfidence])
+}
+
+model Reviewer {
+  id              String         @id @default(uuid()) @db.Uuid
+  userId          String         @db.Uuid
+  title           String
+  subject         String? // folder / subject grouping
+  status          ReviewerStatus @default(READY)
+  generationError String? // user-facing note when AI generation failed or fell back to rules
+  genAttempts     Int            @default(0)
+  lockedUntil     DateTime? // worker lease for background generation
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  user       User              @relation("UserReviewers", fields: [userId], references: [id], onDelete: Cascade)
+  sources    ReviewerSource[]  @relation("ReviewerSources")
+  sections   ReviewerSection[] @relation("ReviewerSections")
+  studyItems StudyItem[]       @relation("ReviewerStudyItems")
+
+  @@unique([userId, id])
+  @@index([userId, subject])
+  @@index([userId, updatedAt])
+  @@index([status, lockedUntil]) // worker claim query
+}
+
+// Multi-file merge: one reviewer built from many assets.
+model ReviewerSource {
+  userId     String @db.Uuid
+  reviewerId String @db.Uuid
+  assetId    String @db.Uuid
+  position   Int    @default(0)
+
+  user     User          @relation("UserReviewerSources", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer Reviewer      @relation("ReviewerSources", fields: [userId, reviewerId], references: [userId, id], onDelete: Cascade)
+  asset    UploadedAsset @relation("AssetReviewerSources", fields: [userId, assetId], references: [userId, id], onDelete: Cascade)
+
+  @@id([reviewerId, assetId])
+  @@index([userId, assetId])
+}
+
+model ReviewerSection {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @db.Uuid
+  reviewerId    String   @db.Uuid
+  position      Int
+  title         String
+  generatedBody Json // canonical content: { bullets, keyTerms, definitions, formulas, explanation, examples }
+  overrideBody  Json? // user edits; regeneration replaces generatedBody only
+  isOverridden  Boolean  @default(false)
+  generatedAt   DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user       User            @relation("UserSections", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer   Reviewer        @relation("ReviewerSections", fields: [userId, reviewerId], references: [userId, id], onDelete: Cascade)
+  sources    SectionSource[] @relation("SectionSources")
+  studyItems StudyItem[]     @relation("SectionStudyItems")
+
+  @@unique([userId, id])
+  @@unique([reviewerId, position])
+  @@index([userId, reviewerId])
+}
+
+// Citations: section -> source blocks (Jump to Source).
+model SectionSource {
+  userId        String @db.Uuid
+  sectionId     String @db.Uuid
+  sourceBlockId String @db.Uuid
+
+  user        User            @relation("UserSectionSources", fields: [userId], references: [id], onDelete: Cascade)
+  section     ReviewerSection @relation("SectionSources", fields: [userId, sectionId], references: [userId, id], onDelete: Cascade)
+  sourceBlock SourceBlock     @relation("SourceBlockSections", fields: [userId, sourceBlockId], references: [userId, id], onDelete: Cascade)
+
+  @@id([sectionId, sourceBlockId])
+  @@index([userId, sourceBlockId])
+}
+
+model StudyItem {
+  id            String        @id @default(uuid()) @db.Uuid
+  userId        String        @db.Uuid
+  reviewerId    String        @db.Uuid
+  sectionId     String?       @db.Uuid
+  sourceBlockId String?       @db.Uuid
+  type          StudyItemType
+  prompt        String
+  choices       Json? // MCQ options; never includes correctness flags
+  answer        Json // server-only; never sent to client before grading
+  explanation   String?
+  mastery       Decimal       @default(0) @db.Decimal(5, 4) // 0–1
+  weight        Decimal       @default(1) @db.Decimal(6, 3) // weak-first ordering
+  lastRating    SelfRating?
+  lastStudiedAt DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  user        User             @relation("UserStudyItems", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer    Reviewer         @relation("ReviewerStudyItems", fields: [userId, reviewerId], references: [userId, id], onDelete: Cascade)
+  section     ReviewerSection? @relation("SectionStudyItems", fields: [userId, sectionId], references: [userId, id], onDelete: Cascade)
+  sourceBlock SourceBlock?     @relation("SourceBlockStudyItems", fields: [userId, sourceBlockId], references: [userId, id], onDelete: Cascade)
+  attempts    StudyAttempt[]   @relation("StudyItemAttempts")
+
+  @@unique([userId, id])
+  @@index([userId, reviewerId, type])
+  @@index([userId, reviewerId, mastery])
+  @@index([userId, sectionId])
+  @@index([userId, sourceBlockId])
+}
+
+model StudyAttempt {
+  id          String      @id @default(uuid()) @db.Uuid
+  userId      String      @db.Uuid
+  studyItemId String      @db.Uuid
+  quizRunId   String?     @db.Uuid // groups answers from one quiz submission
+  rating      SelfRating? // flashcard self-rating
+  response    Json? // quiz answer as submitted
+  isCorrect   Boolean?
+  score       Decimal?    @db.Decimal(5, 4) // 0–1
+  createdAt   DateTime    @default(now())
+
+  user      User      @relation("UserAttempts", fields: [userId], references: [id], onDelete: Cascade)
+  studyItem StudyItem @relation("StudyItemAttempts", fields: [userId, studyItemId], references: [userId, id], onDelete: Cascade)
+
+  @@index([userId, studyItemId, createdAt])
+  @@index([userId, quizRunId])
+}
+
+// Fixed-window rate-limit counters shared by every app instance. Keys are server-built (e.g. "login:ip:1.2.3.4").
+model RateLimit {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
+}

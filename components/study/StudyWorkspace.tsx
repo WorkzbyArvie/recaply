@@ -117,9 +117,18 @@ function BuildStatus({ reviewer }: { reviewer: ReviewerDetail }) {
 
   useEffect(() => {
     if (!generating) return;
-    const t = setInterval(() => router.refresh(), 4000); // server re-renders with fresh status/sections
+    // Poll the status API (never cached) and do a full reload once the build finishes; router.refresh()
+    // alone could keep serving the cached "building" payload on the hosted deployment.
+    const t = setInterval(async () => {
+      try {
+        const r = await api<{ status: string }>(`/api/reviewers/${reviewer.id}`);
+        if (r.status !== "GENERATING") window.location.reload();
+      } catch {
+        /* transient; try again on the next tick */
+      }
+    }, 4000);
     return () => clearInterval(t);
-  }, [generating, router]);
+  }, [generating, reviewer.id]);
 
   if (generating) {
     return (

@@ -26,3 +26,6 @@ export async function DELETE(_req: Request, ctx: { params: Promise<{ reviewerId:
   log("reviewer.deleted", { userId, reviewerId });
   return NextResponse.json({ ok: true });
 }
+
+// Status is polled while a reviewer builds; never serve it from cache.
+export const dynamic = "force-dynamic";

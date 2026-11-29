@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+*.traineddata
+graphify-out
+.claude
+node_modules
+.next
